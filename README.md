@@ -35,7 +35,7 @@ Open:
 - Application health: http://localhost:8000/health
 - Prometheus targets: http://localhost:9090/targets
 - Grafana: http://localhost:3000 (user: admin; password: the generated environment variable)
-- Grafana dashboard: http://localhost:3000/d/esof401-task-api/esof401-task-api-monitoring
+- Grafana dashboard: http://localhost:3000/d/esof401-task-api/esof401-task-api-monitoring-maryam-alkhzraji
 
 Send traffic on Linux/macOS:
 ```sh
@@ -67,7 +67,7 @@ Windows activation: `.venv\Scripts\Activate.ps1`.
 ## CI/CD and monitoring
 The workflow runs on push to main or manual dispatch. It installs Python dependencies, compiles the app, runs automated tests, generates an ephemeral Grafana password, builds the Docker image, starts all three services, sends valid and invalid requests, validates the monitoring endpoints, and tears down the stack. The capture helper verifies live request count and average response time through the Grafana data source and uploads JSON evidence and available screenshots as an Actions artifact. Diagnostic screenshots are explicitly marked, not successful dashboard images.
 
-Prometheus scrapes `app:8000/metrics` every five seconds. Grafana provisions the Prometheus data source and a dashboard with two panels: total HTTP requests and cumulative average response latency (milliseconds).
+Prometheus scrapes `app:8000/metrics` every five seconds. Grafana provisions the Prometheus data source and a dashboard titled ESOF401 - Task API Monitoring - Maryam Alkhzraji with two panels: total HTTP requests and cumulative average response latency (milliseconds).
 
 Verified run: https://github.com/maryamyuyu2-cyber/esof401-final-project/actions/runs/51664616250
 - 10 automated tests passed in the initial CI demonstration.

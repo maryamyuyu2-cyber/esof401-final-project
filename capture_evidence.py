@@ -50,31 +50,64 @@ with sync_playwright() as p:
 
     dashboard = context.request.get(grafana + "/api/dashboards/uid/esof401-task-api")
     assert dashboard.ok and len(dashboard.json()["dashboard"]["panels"]) >= 2
+    assert "Maryam Alkhzraji" in dashboard.json()["dashboard"]["title"]
+    print("Verified named Grafana dashboard:", dashboard.json()["dashboard"]["title"])
     save_json("dashboard-definition.json", dashboard.json()["dashboard"])
 
-    # Optional images: a screenshot failure must not hide the verified readings.
-    def capture(url, name, expected):
+    # Browser screenshots are optional; JSON evidence above is required.
+    # Retry with a second browser engine if a frontend cannot load.
+    def capture(page, url, name, expected):
+        failures = []
+        page.on("requestfailed", lambda r: failures.append(
+            r.url.split("?")[0] + " " + str(r.failure)))
+        page.on("response", lambda r: failures.append(
+            r.url.split("?")[0] + " HTTP " + str(r.status)) if r.status >= 400 else None)
+        page.on("pageerror", lambda e: failures.append(str(e)))
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(10000)
-            body = page.locator("body").inner_text(timeout=10000)
-            if not all(item.lower() in body.lower() for item in expected):
-                print("::warning::UI text did not match for " + name)
-                print("Page URL:", page.url)
-                print("Page text:", body[:1200])
-                page.screenshot(path=str(out / (name + "-diagnostic.png")), full_page=True)
-            else:
-                page.screenshot(path=str(out / (name + ".png")), full_page=True)
-                print("Screenshot captured:", name)
+            page.wait_for_function(
+                "(words) => words.every(w => document.body.innerText.toLowerCase().includes(w.toLowerCase()))",
+                arg=expected, timeout=30000)
+            page.wait_for_timeout(5000)
+            body = page.locator("body").inner_text()
+            if "failed to load its application files" in body.lower():
+                raise RuntimeError("Grafana frontend did not load")
+            page.screenshot(path=str(out / (name + ".png")), full_page=True)
+            print("Screenshot captured:", name)
+            return True
         except Exception as exc:
             print("::warning::Optional screenshot failed for " + name + ": " + str(exc))
             try:
+                print("Page URL:", page.url)
+                print("Page text:", page.locator("body").inner_text(timeout=3000)[:1000])
                 page.screenshot(path=str(out / (name + "-diagnostic.png")), full_page=True)
             except Exception:
                 pass
+            return False
+        finally:
+            if failures:
+                print("Browser diagnostics:", json.dumps(failures[:20]))
 
-    capture(app + "/health", "application-health", ["healthy"])
-    capture(prometheus + "/targets", "prometheus-targets", ["task-api"])
-    url = grafana + dashboard.json()["meta"]["url"] + "?orgId=1&from=now-5m&to=now"
-    capture(url, "grafana-dashboard", ["Total HTTP Requests", "Average Response Time"])
+    capture(page, app + "/health", "application-health", ["healthy"])
+    captures = [
+        (prometheus + "/targets", "prometheus-targets", ["task-api"]),
+        (grafana + dashboard.json()["meta"]["url"] + "?orgId=1&from=now-5m&to=now",
+         "grafana-dashboard", ["Maryam Alkhzraji", "Total HTTP Requests", "Average Response Time"]),
+    ]
+    missing = [item for item in captures if not capture(context.new_page(), *item)]
     browser.close()
+
+    if missing:
+        try:
+            browser = p.firefox.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1440, "height": 1000})
+            login = context.request.post(grafana + "/login", data={
+                "user": "admin", "password": os.environ["GRAFANA_ADMIN_PASSWORD"]
+            })
+            assert login.ok
+            for item in missing:
+                if capture(context.new_page(), *item):
+                    (out / (item[1] + "-diagnostic.png")).unlink(missing_ok=True)
+            browser.close()
+        except Exception as exc:
+            print("::warning::Firefox fallback unavailable: " + str(exc))
