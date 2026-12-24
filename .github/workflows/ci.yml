@@ -1,0 +1,82 @@
+name: ESOF401 CI-CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build application
+        run: |
+          pip install -r requirements-dev.txt
+          python -m compileall -q app.py test_app.py
+
+      - name: Run automated tests
+        run: python -m pytest -v
+
+      - name: Generate temporary password
+        run: |
+          password=$(openssl rand -hex 16)
+          echo "::add-mask::$password"
+          echo "GRAFANA_ADMIN_PASSWORD=$password" >> "$GITHUB_ENV"
+
+      - name: Package with Docker
+        run: docker compose build app
+
+      - name: Deploy services
+        run: docker compose up -d --no-build
+
+      - name: Check application health
+        run: |
+          curl --retry 30 --retry-all-errors --retry-delay 2 -fsS http://localhost:8000/health
+
+      - name: Generate application traffic
+        run: |
+          for i in $(seq 1 20); do
+            curl -fsS http://localhost:8000/tasks
+            curl -fsS -H "Content-Type: application/json" \
+              -d "{\"title\":\"Task $i\"}" \
+              http://localhost:8000/tasks
+          done
+          curl -s -o /dev/null -w "Invalid request: %{http_code}\n" \
+            -H "Content-Type: application/json" \
+            -d '{}' http://localhost:8000/tasks
+
+      - name: Verify Prometheus
+        run: |
+          sleep 12
+          curl -fsSG http://localhost:9090/api/v1/query \
+            --data-urlencode 'query=up{job="task-api"}' \
+            | python -c 'import sys,json; r=json.load(sys.stdin)["data"]["result"]; assert r and r[0]["value"][1]=="1"; print("Prometheus target UP")'
+
+      - name: Verify Grafana dashboard
+        run: |
+          curl --retry 30 --retry-all-errors --retry-delay 2 -fsS \
+            http://localhost:3000/api/health
+          curl -fsS -u "admin:$GRAFANA_ADMIN_PASSWORD" \
+            http://localhost:3000/api/dashboards/uid/esof401-task-api \
+            | python -c 'import sys,json; d=json.load(sys.stdin)["dashboard"]; assert len(d["panels"])>=2; print("Grafana dashboard verified:",d["title"])'
+
+      - name: Show service logs
+        if: always()
+        run: docker compose logs --no-color || true
+
+      - name: Stop services
+        if: always()
+        run: docker compose down || true
