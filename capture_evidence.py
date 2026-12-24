@@ -1,4 +1,4 @@
-"""Capture real monitoring screenshots while the CI Docker stack is running."""
+"""Validate live monitoring data and attempt optional browser screenshots."""
 import json
 import os
 from pathlib import Path
@@ -6,59 +6,75 @@ from playwright.sync_api import sync_playwright
 
 out = Path("evidence")
 out.mkdir(exist_ok=True)
-grafana = "http://localhost:3000"
+grafana = "http://127.0.0.1:3000"
+prometheus = "http://127.0.0.1:9090"
+app = "http://127.0.0.1:8000"
+
+def save_json(name, value):
+    (out / name).write_text(json.dumps(value, indent=2), encoding="utf-8")
+
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
     context = browser.new_context(viewport={"width": 1440, "height": 1000})
     page = context.new_page()
 
-    page.goto("http://localhost:8000/health", wait_until="domcontentloaded")
-    page.screenshot(path=str(out / "application-health.png"))
+    # Verify the live backends first. These checks are required, not optional.
+    health = context.request.get(app + "/health")
+    assert health.ok and health.json()["status"] == "healthy"
+    save_json("application-health.json", health.json())
+    targets = context.request.get(prometheus + "/api/v1/targets")
+    assert targets.ok
+    active = targets.json()["data"]["activeTargets"]
+    assert any(t["health"] == "up" and t["labels"]["job"] == "task-api" for t in active)
+    save_json("prometheus-targets.json", targets.json())
 
-    page.goto("http://localhost:9090/targets", wait_until="domcontentloaded")
-    page.get_by_text("task-api", exact=False).first.wait_for(timeout=30000)
-    page.wait_for_timeout(1500)
-    page.screenshot(path=str(out / "prometheus-targets.png"), full_page=True)
+    login = context.request.post(grafana + "/login", data={
+        "user": "admin", "password": os.environ["GRAFANA_ADMIN_PASSWORD"]
+    })
+    assert login.ok, "Grafana login failed"
 
-    response = context.request.post(
-        grafana + "/login",
-        data={"user": "admin", "password": os.environ["GRAFANA_ADMIN_PASSWORD"]},
-    )
-    if not response.ok:
-        raise RuntimeError("Grafana login failed")
-
-    metrics = context.request.get(
-        grafana + "/api/datasources/proxy/uid/prometheus/api/v1/query",
-        params={"query": "sum(task_api_requests_total)"},
-    )
-    metrics_json = metrics.json()
-    results = metrics_json["data"]["result"]
-    assert metrics.ok and results and float(results[0]["value"][1]) > 0
-    print("Verified request count through Grafana:", results[0]["value"][1])
-    (out / "request-count.json").write_text(json.dumps(metrics_json, indent=2))
+    proxy = grafana + "/api/datasources/proxy/uid/prometheus/api/v1/query"
+    for name, expr in [
+        ("request-count", "sum(task_api_requests_total)"),
+        ("average-response-ms", "1000 * sum(task_api_request_duration_seconds_sum) / clamp_min(sum(task_api_request_duration_seconds_count), 1)"),
+    ]:
+        response = context.request.get(proxy, params={"query": expr})
+        assert response.ok
+        data = response.json()
+        results = data["data"]["result"]
+        assert results, "No metric samples"
+        value = float(results[0]["value"][1])
+        assert value > 0 if name == "request-count" else value >= 0
+        print("Verified live metric", name, "=", value)
+        save_json(name + ".json", data)
 
     dashboard = context.request.get(grafana + "/api/dashboards/uid/esof401-task-api")
-    assert dashboard.ok
-    target = grafana + dashboard.json()["meta"]["url"]
-    target += "?orgId=1&from=now-1m&to=now"
-    print("Opening Grafana dashboard:", target)
+    assert dashboard.ok and len(dashboard.json()["dashboard"]["panels"]) >= 2
+    save_json("dashboard-definition.json", dashboard.json()["dashboard"])
 
-    try:
-        page.goto(target, wait_until="domcontentloaded", timeout=60000)
-        if "/login" in page.url:
-            page.locator('input[name="user"]').fill("admin")
-            page.locator('input[name="password"]').fill(os.environ["GRAFANA_ADMIN_PASSWORD"])
-            page.get_by_role("button", name="Log in").click()
-            page.goto(target, wait_until="domcontentloaded")
-        page.get_by_text("Total HTTP Requests", exact=False).first.wait_for(timeout=60000)
-        page.get_by_text("Average Response Time", exact=False).first.wait_for(timeout=60000)
-        page.wait_for_timeout(7000)
-        page.screenshot(path=str(out / "grafana-dashboard.png"), full_page=True)
-    except Exception:
-        print("Grafana page URL:", page.url)
-        print("Grafana page text:", page.locator("body").inner_text(timeout=3000)[:1500])
-        # Save a diagnostic screenshot, clearly separated from successful evidence.
-        page.screenshot(path=str(out / "grafana-diagnostic.png"), full_page=True)
-        raise
-    finally:
-        browser.close()
+    # Optional images: a screenshot failure must not hide the verified readings.
+    def capture(url, name, expected):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(10000)
+            body = page.locator("body").inner_text(timeout=10000)
+            if not all(item.lower() in body.lower() for item in expected):
+                print("::warning::UI text did not match for " + name)
+                print("Page URL:", page.url)
+                print("Page text:", body[:1200])
+                page.screenshot(path=str(out / (name + "-diagnostic.png")), full_page=True)
+            else:
+                page.screenshot(path=str(out / (name + ".png")), full_page=True)
+                print("Screenshot captured:", name)
+        except Exception as exc:
+            print("::warning::Optional screenshot failed for " + name + ": " + str(exc))
+            try:
+                page.screenshot(path=str(out / (name + "-diagnostic.png")), full_page=True)
+            except Exception:
+                pass
+
+    capture(app + "/health", "application-health", ["healthy"])
+    capture(prometheus + "/targets", "prometheus-targets", ["task-api"])
+    url = grafana + dashboard.json()["meta"]["url"] + "?orgId=1&from=now-5m&to=now"
+    capture(url, "grafana-dashboard", ["Total HTTP Requests", "Average Response Time"])
+    browser.close()
